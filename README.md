@@ -4,6 +4,10 @@ inspect-ai reconstruction eval suite for [prussian-mcp](https://github.com/strfr
 Feeds an English gloss to the `prussian-agent` toolset and scores the Old
 Prussian output against the gold subtitle corpus.
 
+The tool contract (`../mcp/prompts/contract.md`) and base vocabulary
+(`../mcp/prompts/base_vocab.md`) are shared with the MCP server's `system`
+prompt, so prussian-bot runs the same surface as `instruct=basevocab`.
+
 ## Layout
 
 | Path | Role |
@@ -11,7 +15,9 @@ Prussian output against the gold subtitle corpus.
 | `evals/reconstruction.py` | The inspect-ai `Task` — prompt-surface knob (`instruct`), scorer, `submit()`-based agent loop. |
 | `evals/corpus_dataset.py` | Dataset loader — joins the YouTube corpus with the ConLL-U silver parse for the focus-token recovery metric. |
 | `scripts/ragas_analysis.py` | Post-processes inspect-ai eval logs with RAGAS-style metrics (context recall, faithfulness). |
-| `run_multi_model_eval.sh` | Runs the reconstruction task across multiple model/embedding configs. |
+| `evals/grammar_probe.py` | Stub `grammar(chapter)` tool (`-T grammar_probe=true`) — records which grammar chapters a model asks for. |
+| `data/eval_v2.jsonl` | Current 30-sentence eval set (`-T dataset=data/eval_v2.jsonl`). |
+| `run_eval.sh` | Runs the reconstruction task through the Cohere adapter. |
 | `logs/` | Eval run output (gitignored). |
 
 ## Setup
@@ -37,9 +43,22 @@ uv run inspect eval evals/reconstruction.py --model openai/$OPENAI_MODEL -T limi
 uv run inspect eval evals/reconstruction.py -T instruct=basevocab -T pos=ADV
 uv run inspect view
 
-./run_multi_model_eval.sh --limit 10 --instruct basevocab
+# current standard run (bot-equivalent surface)
+uv run inspect eval evals/reconstruction.py --model openai-api/local/$OPENAI_MODEL \
+  -T dataset=data/eval_v2.jsonl -T instruct=basevocab -T agent=basic
+
 uv run python scripts/ragas_analysis.py logs/
 ```
+
+Task knobs (`-T`):
+
+| Knob | Values |
+|---|---|
+| `instruct` | `minimal`, `contract`, `syntax`, `basevocab`, `basevocab+syntax`, `vocab` |
+| `agent` | `basic` (append-only history, like prussian-bot) or `compacting` (history rewritten after each tool round) |
+| `dataset` | JSONL of inspect samples, relative to this repo; default is the quasi-gold corpus (filtered by `pos`) |
+| `hints` | `none` or `dipmt` (per-sentence word candidates + corpus exemplars; needs `data/dipmt` in mcp) |
+| `grammar_probe` | `true` adds the stub `grammar(chapter)` tool |
 
 ## RunPod (self-hosted inference)
 

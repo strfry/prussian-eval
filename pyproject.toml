@@ -5,7 +5,7 @@ description = "inspect-ai reconstruction eval suite for prussian-mcp"
 readme = "README.md"
 requires-python = "==3.12.*"
 dependencies = [
-    "prussian-mcp",
+    "prussian-mcp[dipmt]",
     "inspect-ai>=0.3.247",
     "openai>=1.50",
     "ragas>=0.2",

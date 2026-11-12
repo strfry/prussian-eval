@@ -10,8 +10,9 @@ gold subtitle.  The input surface is a knob (``instruct``):
   ``PRUSSIAN: <sentence>`` line).  Fixes empty/commentary finals.
 * ``syntax``   — the Prussian syntax rules (``prompts/syntax_rules.txt``) as
   reference, nothing else (no contract).
-* ``basevocab`` — contract + ``prompts/base_vocab.md`` + syntax rules
-  (function words in context instead of burning search steps on them).
+* ``basevocab`` — contract + ``prompts/base_vocab.md`` (function words in
+  context instead of burning search steps on them).
+* ``basevocab+syntax`` — ``basevocab`` + syntax rules.
 * ``vocab``    — contract + base vocab + adverb rules + syntax rules.
 
 The final answer is collected via a ``submit()`` tool (``basic_agent``): the
@@ -40,6 +41,7 @@ from collections import Counter
 from pathlib import Path
 
 from inspect_ai import Task, task
+from inspect_ai.dataset import json_dataset
 from inspect_ai.model import ChatMessageUser
 
 import evals.providers.cohere  # noqa: F401 — registers the "cohere" model API
@@ -50,12 +52,13 @@ from inspect_ai.scorer import (
     metric,
     scorer,
 )
-from inspect_ai.solver import Generate, TaskState, solver
+from inspect_ai.solver import Generate, TaskState, basic_agent, solver
 
 from prussian.adapters.agent.runner import extract_candidate
 from prussian.tools import validate_tool
 
 from evals.corpus_dataset import make_dataset
+from evals.grammar_probe import grammar
 from prussian.adapters.inspect_tools import (
     get_word_forms,
     lookup_prussian_word,
@@ -69,15 +72,11 @@ _PROMPTS = Path(__file__).resolve().parent.parent.parent / "mcp" / "prompts"
 # Task statement — neutral register framing (reconstructed Prussian, no
 # "Old Prussian (Palmaitis/Klussis system)" labelling, which misleads models
 # into academic mode).  Lives in the user message so the surface stays under
-# the eval's control (no system prompt).
+# the eval's control (no system prompt).  The tool-workflow core
+# (``prompts/contract.md``) is shared with the MCP server's ``system`` prompt.
 _CONTRACT = (
     "Translate the sentence below into reconstructed Prussian (Prūsiskan).\n"
-    "First call consult_linguist() to analyse the sentence structure and "
-    "identify which words you need to look up. Do NOT call search_dictionary "
-    "for any word listed in the BASE VOCABULARY or in the WORDS FOUND SO FAR "
-    "section — those forms are already exact. Then find each remaining word "
-    "with search_dictionary, fetch the exact inflected form with "
-    "get_word_forms, and check your draft with validate_prussian.\n"
+    + (_PROMPTS / "contract.md").read_text(encoding="utf-8").strip() + "\n"
     "When you are done, briefly explain your translation choices (which "
     "case / ending you picked and why), then call submit() with ONLY the "
     "Prussian sentence."
@@ -101,60 +100,74 @@ _ADVERBS = (
 )
 
 
-def _instruction(instruct: str) -> str:
+def _instruction(instruct: str, contract: str = _CONTRACT) -> str:
     """Header text prepended to the ``Translate: <en>`` line (or '' for minimal)."""
     if instruct == "minimal":
         return ""
+    rules = lambda: (_PROMPTS / "syntax_rules.txt").read_text(encoding="utf-8").strip()
+    vocab = lambda: (_PROMPTS / "base_vocab.md").read_text(encoding="utf-8").strip()
     if instruct == "contract":
-        return _CONTRACT
+        return contract
     if instruct == "syntax":
         # The task statement plus the syntax rules as reference.  Rules
         # alone don't work: without a task line the model neither uses
         # the tools nor knows the target language (verified 2026-07-14:
         # submit-only transcripts, English echoed back).
-        rules = (_PROMPTS / "syntax_rules.txt").read_text(encoding="utf-8").strip()
-        return _CONTRACT + "\n\nSyntax rules to respect:\n\n" + rules
+        return contract + "\n\nSyntax rules to respect:\n\n" + rules()
     if instruct == "basevocab":
-        # Contract + base vocabulary + syntax rules ("vocab" without the
-        # adverb block).  The base vocabulary is in context because trace
-        # analysis showed function words cause search retry loops
-        # (5 queries for "I") that blow up the step count and, with it,
-        # the quadratic token bill.
-        rules = (_PROMPTS / "syntax_rules.txt").read_text(encoding="utf-8").strip()
-        vocab = (_PROMPTS / "base_vocab.md").read_text(encoding="utf-8").strip()
-        return (
-            _CONTRACT
-            + "\n\n" + vocab
-            + "\n\nSyntax rules to respect:\n\n" + rules
-        )
+        # Contract + base vocabulary.  The base vocabulary is in context
+        # because trace analysis showed function words cause search retry
+        # loops (5 queries for "I") that blow up the step count.  No syntax
+        # rules: ~1.4k instead of ~5k header tokens (local prefill budget).
+        return contract + "\n\n" + vocab()
+    if instruct == "basevocab+syntax":
+        return contract + "\n\n" + vocab() + "\n\nSyntax rules to respect:\n\n" + rules()
     if instruct == "vocab":
-        # "syntax" plus the engine-verified base vocabulary (pronouns,
-        # copula, particles, prepositions with government).  Failure
-        # analysis of the syntax runs showed content words mostly hit
-        # while discourse particles and function words missed.
-        rules = (_PROMPTS / "syntax_rules.txt").read_text(encoding="utf-8").strip()
-        vocab = (_PROMPTS / "base_vocab.md").read_text(encoding="utf-8").strip()
+        # "basevocab+syntax" plus the adverb block.  Failure analysis of
+        # the syntax runs showed content words mostly hit while discourse
+        # particles and function words missed.
         return (
-            _CONTRACT
-            + "\n\n" + vocab
+            contract
+            + "\n\n" + vocab()
             + "\n\n" + _ADVERBS
-            + "\n\nSyntax rules to respect:\n\n" + rules
+            + "\n\nSyntax rules to respect:\n\n" + rules()
         )
     raise ValueError(f"unknown instruct mode: {instruct!r}")
 
 
 @solver
-def build_prompt(instruct: str = "minimal", prefix: str = "Translate: "):
+def build_prompt(instruct: str = "minimal", prefix: str = "Translate: ",
+                 contract: str = _CONTRACT, hints: str = "none"):
     """Set the user message from the sample input (no str.format — the syntax
-    rules may contain braces)."""
-    header = _instruction(instruct)
+    rules may contain braces).  ``hints="dipmt"`` inserts the per-sentence
+    DiPMT++ block (word candidates + corpus exemplars, see
+    ``prussian.dipmt.hints``) between the header and the input line."""
+    header = _instruction(instruct, contract)
+    hinter = _dipmt_hints() if hints == "dipmt" else None
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
-        content = (header + "\n\n" if header else "") + prefix + state.input_text
+        content = (header + "\n\n" if header else "")
+        if hinter is not None:
+            import anyio
+            block = await anyio.to_thread.run_sync(hinter.render, state.input_text)
+            content += block + "\n\n"
+        content += prefix + state.input_text
         state.messages = [ChatMessageUser(content=content)]
         return state
 
     return solve
+
+def _dipmt_hints():
+    """Shared ``Hints`` (dictionary engine + induced lexicon + BM25 pool)."""
+    global _HINTS
+    if _HINTS is None:
+        from prussian.dipmt.hints import Hints
+        from prussian.tools.runtime import get_engine
+        _HINTS = Hints(get_engine())
+    return _HINTS
+
+
+_HINTS = None
 
 # ── text helpers ──────────────────────────────────────────────────────────────
 
@@ -408,177 +421,64 @@ _SUBMIT_DESCRIPTION = (
 )
 
 
-def _tool_name(t):
-    ri = getattr(t, "__registry_info__", None)
-    if ri is not None:
-        return ri.name
-    return getattr(t, "__name__", repr(t))
+# Cap per tool result in the compacted message: search_dictionary returns up to
+# ~4k chars of near-miss entries; the top hits are at the start.
+_RESULT_CAP = 2500
+
+_SUBMIT_NUDGE = (
+    "You have not submitted an answer yet. If the translation above is "
+    "final, call submit() with ONLY the Prussian sentence; otherwise "
+    "continue with the tools."
+)
 
 
-@tool
-def consult_linguist():
-    async def execute(question: str, analysis: str) -> str:
-        """Consult a Prussian linguistics expert. Call this to analyse the
-        sentence structure, identify which words need lookup vs. which are
-        in the base vocabulary, and plan your translation approach. After
-        your initial analysis, proceed directly with search_dictionary and
-        get_word_forms — do not call consult_linguist again unless you are
-        stuck.
-
-        Args:
-          question: The linguistic question or sentence you are working on.
-          analysis: Your analysis of the sentence: structure, which words
-            to look up, which are in the base vocab, and your translation
-            plan.
-        """
-        return f"Analysis recorded. Proceed with your plan: {analysis[:120]}"
-
-    return execute
+def _call_key(tc) -> str:
+    args = json.dumps(tc.arguments or {}, ensure_ascii=False, sort_keys=True)
+    return f"{tc.function}({args})"
 
 
-def _extract_findings(messages, last_assistant_msg):
-    """Parse tool-call arguments + tool-result JSON from the last round.
-
-    Returns a dict with keys: analyses, words, forms, lookup, validation.
-    """
-    findings: dict = {
-        "analyses": [],
-        "words": [],
-        "forms": [],
-        "lookup": [],
-        "validation": None,
-    }
-
-    # collect tool-call arguments from the last assistant message
-    tcs = getattr(last_assistant_msg, "tool_calls", None) or []
-    call_args: dict[str, list[dict]] = {}
-    for tc in tcs:
-        call_args.setdefault(tc.function, []).append(tc.arguments or {})
-
-    # consult_linguist → analysis text
-    for args in call_args.get("consult_linguist", []):
-        a = args.get("analysis") or ""
-        q = args.get("question") or ""
-        if a:
-            findings["analyses"].append(a if not q else f"Q: {q}\n{a}")
-
-    # tool results (role=tool messages after the last assistant message)
-    tool_msgs = [m for m in messages if m.role == "tool"]
-    # map tool_call_id → function name from the assistant message
-    id_to_fn = {tc.id: tc.function for tc in tcs}
-
-    for tm in tool_msgs:
-        fn = tm.function or id_to_fn.get(getattr(tm, "tool_call_id", None), "")
-        raw = tm.content
-        if isinstance(raw, str):
-            content = raw
-        elif isinstance(raw, list):
-            content = " ".join(
-                c.text if hasattr(c, "text") else str(c)
-                for c in raw
-            )
-        else:
-            content = str(raw or "")
-        try:
-            data = json.loads(content)
-        except (json.JSONDecodeError, TypeError):
-            continue
-
-        if fn == "search_dictionary":
-            if isinstance(data, list):
-                # only take the top result per query (search returns 10)
-                for entry in data[:1]:
-                    word = entry.get("word", "")
-                    trs = entry.get("translations", {})
-                    engl = ", ".join(trs.get("engl", [])) or ", ".join(
-                        v for vs in trs.values() for v in (vs if isinstance(vs, list) else [vs])
-                    )
-                    if word:
-                        findings["words"].append(f"{word} ({engl})" if engl else word)
-
-        elif fn == "get_word_forms":
-            if isinstance(data, list):
-                for entry in data:
-                    lemma = entry.get("lemma", "")
-                    forms = entry.get("forms", [])
-                    form_strs = [
-                        f"{f.get('form','')} [{', '.join(f.get('tags',[]))}]"
-                        for f in forms
-                        if f.get("form")
-                    ]
-                    if lemma:
-                        desc = entry.get("desc", "")
-                        findings["forms"].append(
-                            f"{lemma}" + (f" ({desc})" if desc else "")
-                            + (f": {'; '.join(form_strs)}" if form_strs else " — no forms matched")
-                        )
-
-        elif fn == "lookup_prussian_word":
-            if isinstance(data, list):
-                for tok in data:
-                    surface = tok.get("token", tok.get("word", ""))
-                    lemma = tok.get("lemma", "")
-                    tags = ", ".join(tok.get("tags", []))
-                    if surface:
-                        findings["lookup"].append(
-                            f"{surface}" + (f" → {lemma}" if lemma else "")
-                            + (f" [{tags}]" if tags else "")
-                        )
-
-        elif fn == "validate_prussian":
-            overall = data.get("overall", {}) if isinstance(data, dict) else {}
-            status = overall.get("status", "")
-            n_viol = overall.get("n_violations", "?")
-            sentences = data.get("sentences", []) if isinstance(data, dict) else []
-            violations = []
-            for s in sentences:
-                for v in s.get("violations", []):
-                    violations.append(
-                        f"{v.get('check','')}: {v.get('message','')}"
-                    )
-            val = f"status={status}, violations={n_viol}"
-            if violations:
-                val += "\n  " + "\n  ".join(violations)
-            findings["validation"] = val
-
-    return findings
+def _tool_text(tm) -> str:
+    if getattr(tm, "error", None):
+        return f"ERROR: {tm.error.message}"
+    text = tm.text if hasattr(tm, "text") else str(tm.content or "")
+    text = text.strip()
+    if len(text) > _RESULT_CAP:
+        text = text[:_RESULT_CAP].rstrip() + "\n…(truncated)"
+    return text
 
 
-def _build_compacted_message(header: str, findings: dict, prefix: str, input_text: str) -> str:
-    """Build a fresh user message: original header + findings block + translate line."""
+def _build_compacted_message(
+    header: str, results: dict, prefix: str, input_text: str, rounds_left: int
+) -> str:
+    """Original header + every tool result so far (verbatim) + translate line.
+
+    Only tool output is carried over — never the model's own prose or
+    reasoning, so a wrong guess is not frozen into later rounds.  The first
+    message is built the same way (empty results), so the hint on parallel
+    calls is there from round one.  A repeated
+    call keeps one entry and is marked, so the model sees it already has
+    that answer."""
     parts = [header]
-
-    # accumulate findings sections
-    sections: list[str] = []
-    if findings["analyses"]:
-        sections.append(
-            "PREVIOUS ANALYSIS (from consult_linguist):\n"
-            + "\n---\n".join(findings["analyses"])
+    if results:
+        lines = [
+            (
+                "TOOL RESULTS SO FAR (verbatim tool output — rely on these, "
+                "do not repeat a call listed here):"
+            )
+        ]
+        for key, (text, n) in results.items():
+            mark = f"  [called {n}×]" if n > 1 else ""
+            lines.append(f"### {key}{mark}\n{text}")
+        parts.append("\n\n".join(lines))
+    parts.append(
+        "You can call several tools in one round — e.g. look up all missing "
+        "words at once, then fetch all their forms at once."
+    )
+    if rounds_left <= 3:
+        parts.append(
+            f"Only {rounds_left} tool round(s) left. If you have a translation, "
+            "call submit() now."
         )
-    if findings["words"]:
-        sections.append(
-            "WORDS FOUND SO FAR (do NOT search for these again):\n"
-            + "\n".join(f"- {w}" for w in findings["words"])
-        )
-    if findings["forms"]:
-        sections.append(
-            "FORMS RETRIEVED:\n"
-            + "\n".join(f"- {f}" for f in findings["forms"])
-        )
-    if findings["lookup"]:
-        sections.append(
-            "WORDS CHECKED (lookup_prussian_word):\n"
-            + "\n".join(f"- {l}" for l in findings["lookup"])
-        )
-    if findings["validation"]:
-        sections.append(
-            "LAST VALIDATION:\n"
-            + findings["validation"]
-        )
-
-    if sections:
-        parts.append("\n\n".join(sections))
-
     parts.append(prefix + input_text)
     return "\n\n".join(parts)
 
@@ -588,11 +488,10 @@ def compacting_agent(tools, init=None, message_limit=80, max_rounds=12, prefix="
     """Agent that compacts the chat history after every tool round.
 
     After each round of tool calls, the entire message history is replaced
-    with a single user message that contains the original instruction
-    header plus an accumulated 'findings' block (words found, forms
-    retrieved, validation status, prior analyses).  This keeps token cost
-    linear (not quadratic) and prevents Cohere command-r from re-firing
-    the same searches on a growing history.
+    with a single user message: the original instruction header plus the
+    verbatim results of all tool calls so far (deduplicated by call).  Token
+    cost stays linear, and earlier results stay visible next to later ones
+    instead of being buried in a long history.
     """
 
     @tool
@@ -627,24 +526,22 @@ def compacting_agent(tools, init=None, message_limit=80, max_rounds=12, prefix="
 
         input_text = state.input_text
         model = get_model()
-        findings: dict = {
-            "analyses": [],
-            "words": [],
-            "forms": [],
-            "lookup": [],
-            "validation": None,
-        }
+        # call key → (latest result text, number of calls); insertion order kept
+        results: dict[str, tuple[str, int]] = {}
+        nudged = False
+        state.messages = [
+            ChatMessageUser(
+                content=_build_compacted_message(
+                    header, results, prefix, input_text, max_rounds
+                )
+            )
+        ]
 
         for _round in range(max_rounds):
-            # drop consult_linguist after round 2 to force progression
-            round_tools = all_tools if _round < 2 else [
-                t for t in all_tools
-                if _tool_name(t) != "consult_linguist"
-            ]
             # generate with current (single) user message
             state.output = await model.generate(
                 input=state.messages,
-                tools=round_tools,
+                tools=all_tools,
             )
 
             if state.output.stop_reason == "model_length":
@@ -654,9 +551,15 @@ def compacting_agent(tools, init=None, message_limit=80, max_rounds=12, prefix="
             tcs = getattr(msg, "tool_calls", None) or []
 
             if not tcs:
-                # model produced text, no tool calls → treat as final answer
                 state.messages.append(msg)
-                break
+                if nudged:
+                    # second prose answer in a row → treat as final answer
+                    break
+                # first prose answer: ask once for submit(), like basic_agent's
+                # continue_message; the prose stays visible for this one round
+                nudged = True
+                state.messages.append(ChatMessageUser(content=_SUBMIT_NUDGE))
+                continue
 
             # check for submit() before executing tools
             submitted = any(tc.function == _SUBMIT_NAME for tc in tcs)
@@ -671,20 +574,18 @@ def compacting_agent(tools, init=None, message_limit=80, max_rounds=12, prefix="
                 state.messages.extend(result.messages)
                 break
 
-            # extract findings from this round
-            round_findings = _extract_findings(result.messages, msg)
-            for k in ("analyses", "words", "forms", "lookup"):
-                # dedup while preserving order
-                seen = set(findings[k])
-                for item in round_findings[k]:
-                    if item not in seen:
-                        findings[k].append(item)
-                        seen.add(item)
-            if round_findings["validation"]:
-                findings["validation"] = round_findings["validation"]
+            id_to_key = {tc.id: _call_key(tc) for tc in tcs}
+            for tm in result.messages:
+                if tm.role != "tool":
+                    continue
+                key = id_to_key.get(tm.tool_call_id) or f"{tm.function}(?)"
+                n = results.pop(key, ("", 0))[1]
+                results[key] = (_tool_text(tm), n + 1)
 
             # compact: replace entire history with a fresh user message
-            compacted = _build_compacted_message(header, findings, prefix, input_text)
+            compacted = _build_compacted_message(
+                header, results, prefix, input_text, max_rounds - _round - 1
+            )
             state.messages = [ChatMessageUser(content=compacted)]
 
         return state
@@ -698,21 +599,67 @@ def reconstruction(
     instruct: str = "minimal",
     prefix: str = "Translate: ",
     message_limit: int = 80,
+    agent: str = "compacting",
+    grammar_probe: bool = False,
+    dataset: str | None = None,
+    hints: str = "none",
 ) -> Task:
-    return Task(
-        dataset=make_dataset(pos=pos),
-        solver=compacting_agent(
-            tools=[
-                consult_linguist(),
-                search_dictionary(),
-                lookup_prussian_word(),
-                get_word_forms(),
-                validate_prussian(),
-            ],
-            init=build_prompt(instruct=instruct, prefix=prefix),
+    """``agent``: ``compacting`` rewrites the history after every tool round;
+    ``basic`` is inspect's append-only ``basic_agent`` (prefix-cache
+    friendly on local llama.cpp, quadratic input cost elsewhere).
+    ``grammar_probe`` adds the stub ``grammar(chapter)`` tool (see
+    ``evals/grammar_probe.py``) to see which chapters a model asks for.
+    ``dataset`` loads a prepared JSONL of inspect samples (``id``, ``input``,
+    ``target``, ``metadata``) via ``json_dataset`` instead of the quasi-gold
+    corpus; relative paths resolve against the eval project root, ``pos`` is
+    then ignored (e.g. ``-T dataset=data/eval_v2.jsonl``).
+    ``hints``: ``none`` or ``dipmt`` (per-sentence word candidates and
+    corpus exemplars in the user message; needs ``data/dipmt`` built by
+    ``prussian.dipmt.align`` in the mcp checkout)."""
+    if hints not in ("none", "dipmt"):
+        raise ValueError(f"unknown hints: {hints!r}")
+    tools = [
+        search_dictionary(),
+        lookup_prussian_word(),
+        get_word_forms(),
+        validate_prussian(),
+    ]
+    if grammar_probe:
+        tools.append(grammar())
+    if agent == "compacting":
+        solver_ = compacting_agent(
+            tools=tools,
+            init=build_prompt(instruct=instruct, prefix=prefix, hints=hints),
             message_limit=message_limit,
             prefix=prefix,
+        )
+    elif agent == "basic":
+        solver_ = basic_agent(
+            # init replaces basic_agent's default system message — the
+            # surface stays exactly build_prompt's user message.
+            init=build_prompt(instruct=instruct, prefix=prefix, hints=hints),
+            tools=tools,
+            max_attempts=1,
+            message_limit=message_limit,
+            submit_description=_SUBMIT_DESCRIPTION,
+            continue_message=(
+                "You have not submitted an answer yet. When you have the "
+                "final Prussian translation, call submit() with the "
+                "sentence as the answer."
+            ),
+        )
+    else:
+        raise ValueError(f"unknown agent: {agent!r}")
+    return Task(
+        # relative to the eval project root: inspect runs tasks from evals/
+        dataset=(
+            json_dataset(str(Path(__file__).resolve().parent.parent / dataset))
+            if dataset
+            else make_dataset(pos=pos)
         ),
+        solver=solver_,
         scorer=gold_match(),
-        metadata={"instruct": instruct, "pos": pos},
+        metadata={"instruct": instruct, "pos": pos, "agent": agent,
+                  "grammar_probe": grammar_probe, "dataset": dataset,
+                  "hints": hints},
     )
