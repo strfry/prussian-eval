@@ -42,7 +42,7 @@ from pathlib import Path
 
 from inspect_ai import Task, task
 from inspect_ai.dataset import json_dataset
-from inspect_ai.model import ChatMessageUser
+from inspect_ai.model import ChatMessageUser, GenerateConfig
 
 import evals.providers.cohere  # noqa: F401 — registers the "cohere" model API
 from inspect_ai.scorer import (
@@ -603,6 +603,7 @@ def reconstruction(
     grammar_probe: bool = False,
     dataset: str | None = None,
     hints: str = "none",
+    reasoning_history: str = "none",
 ) -> Task:
     """``agent``: ``compacting`` rewrites the history after every tool round;
     ``basic`` is inspect's append-only ``basic_agent`` (prefix-cache
@@ -615,7 +616,9 @@ def reconstruction(
     then ignored (e.g. ``-T dataset=data/eval_v2.jsonl``).
     ``hints``: ``none`` or ``dipmt`` (per-sentence word candidates and
     corpus exemplars in the user message; needs ``data/dipmt`` built by
-    ``prussian.dipmt.align`` in the mcp checkout)."""
+    ``prussian.dipmt.align`` in the mcp checkout).
+    ``reasoning_history``: inspect's setting (``none``/``last``/``all``/``auto``)
+    for re-sending earlier reasoning; ``none`` by default, see below."""
     if hints not in ("none", "dipmt"):
         raise ValueError(f"unknown hints: {hints!r}")
     tools = [
@@ -651,6 +654,12 @@ def reconstruction(
     else:
         raise ValueError(f"unknown agent: {agent!r}")
     return Task(
+        # don't re-send reasoning: over OpenAI-compatible gateways inspect
+        # serialises the encrypted reasoning_details as <think signature=…>
+        # text into the assistant content — 11k–88k chars per turn, 67–79 %
+        # of the input with append-only history (muse, iceman, gpt-*-luna),
+        # and useless to the model as plain text.
+        config=GenerateConfig(reasoning_history=reasoning_history),
         # relative to the eval project root: inspect runs tasks from evals/
         dataset=(
             json_dataset(str(Path(__file__).resolve().parent.parent / dataset))

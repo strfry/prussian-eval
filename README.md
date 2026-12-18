@@ -17,6 +17,7 @@ prompt, so prussian-bot runs the same surface as `instruct=basevocab`.
 | `scripts/ragas_analysis.py` | Post-processes inspect-ai eval logs with RAGAS-style metrics (context recall, faithfulness). |
 | `evals/grammar_probe.py` | Stub `grammar(chapter)` tool (`-T grammar_probe=true`) — records which grammar chapters a model asks for. |
 | `data/eval_v2.jsonl` | Current 30-sentence eval set (`-T dataset=data/eval_v2.jsonl`). |
+| `scripts/build_kleiner_prinz.py` | DE→Prussian set from *Der kleine Prinz* (ch. 1–8), Prussian side normalised to Twanksta spelling by `fst` `make palmaitis` + `normalize_source.py`. Output `data/kleiner_prinz.jsonl` is gitignored (copyrighted text); run with `-T 'prefix="Translate from German: "'`. |
 | `run_eval.sh` | Runs the reconstruction task through the Cohere adapter. |
 | `logs/` | Eval run output (gitignored). |
 

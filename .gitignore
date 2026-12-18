@@ -11,3 +11,6 @@ env.*.sh
 logs/
 evals/results/
 *.eval
+
+# copyrighted source text (Kleiner Prinz), built locally by scripts/build_kleiner_prinz.py
+data/kleiner_prinz*.jsonl
